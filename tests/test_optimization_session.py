@@ -457,6 +457,149 @@ def test_knowledge_delivery_is_retained_and_bound_to_round(session, capsys):
     result = submit(session, 2, capsys)
     assert result["latest_observation"]["contexts"] == [delivered["reference"]]
 
+    from inferrsi.apps.views.dashboard import dashboard_snapshot
+
+    data = dashboard_snapshot(session)["data"]
+    retrieval, = data["managed_retrievals"]
+    assert retrieval["round"] == 1 and "external" not in retrieval
+    assert data["candidates"][0]["knowledge_uses"] == []
+
+
+def test_cannbot_query_and_read_trace_to_candidate(tmp_path, task, capsys, monkeypatch):
+    from inferrsi.apps.cannbot import project
+    from inferrsi.apps.views.dashboard import dashboard_snapshot
+
+    revision, digest = "a" * 40, "b" * 64
+    locator = "ops/ascendc/apis/synthetic"
+    uncited = "ops/ascendc/apis/uncited"
+    card_text = "synthetic external body"
+    search_query = "cache per-step masks ran out of device memory"
+    phase = {"state": "ok", "items": [locator, uncited]}
+    monkeypatch.setattr(project, "describe", lambda *a, **kw: {
+        "state": "ok", "revision": revision,
+    })
+
+    def search(query, *, platform, limit, **kwargs):
+        assert (query, platform, limit) == (search_query, "a3", 2)
+        if phase["state"] != "ok":
+            raise project.ChannelFailure("private worker diagnostics", state=phase["state"])
+        return {
+            "revision": revision,
+            "items": [
+                {"locator": ref, "card_sha256": digest, "score": 7, "summary": card_text}
+                for ref in phase["items"]
+            ],
+        }
+
+    def read(ref, *, expected_revision, expected_sha256, page, timeout):
+        assert ref in (locator, uncited)
+        assert (expected_revision, expected_sha256, page) == (revision, digest, 1)
+        return {"state": "ok", "locator": ref, "revision": revision, "card_sha256": digest,
+                "page": 1, "pages": 1, "text": card_text}
+
+    monkeypatch.setattr(project, "search", search)
+    monkeypatch.setattr(project, "read", read)
+    root = tmp_path / "with-cannbot"
+    operation = ["benchmarks", "session"]
+    session_args = ["--session", str(root)]
+    start_args = [*operation, "start", task.name, *session_args, "--rounds", "3",
+                  "--max-minutes", "5", "--evaluation-timeout-seconds", "15",
+                  "--condition", "synthetic-combined", "--evaluation-args", "",
+                  "--cannbot-platform", "a3"]
+    with pytest.raises(SystemExit):
+        main([*start_args, "--knowledge", "off"])
+    assert "requires --knowledge on" in capsys.readouterr().err
+    assert not root.exists()
+    assert main(start_args) == 0
+    started = json.loads(capsys.readouterr().out)
+    assert started["external_knowledge"]["platform"] == "a3"
+
+    query_args = [*operation, "knowledge", *session_args, "--query", search_query,
+                  "--context-bytes", "8192", "--limit", "2"]
+    assert main(query_args) == 0
+    answer = json.loads(capsys.readouterr().out)
+    search_path = answer["external"]["reference"]["path"]
+    local_path = answer["reference"]["path"]
+    local_item = answer["context"]["contexts"][0]["ref"]
+    before = dashboard_snapshot(root)["data"]
+    query, = before["managed_retrievals"]
+    assert query["query"] == search_query and query["round"] == 1
+    assert any(x["ref"] == local_item and x["delivered"] for x in query["items"])
+    assert query["external"]["state"] == "ok"
+    assert query["external"]["count"] == 2
+    assert query["external"]["reads"] == []
+    assert not before["candidates"]
+
+    read_args = [*operation, "knowledge-read", *session_args, "--search-ref", search_path,
+                 "--locator"]
+    with pytest.raises(SystemExit):
+        main([*read_args, "ops/ascendc/not-from-search"])
+    assert "from the recorded search" in capsys.readouterr().err
+    capsys.readouterr()
+    assert main([*read_args, uncited]) == 0
+    capsys.readouterr()
+    assert main([*read_args, locator]) == 0
+    delivery = json.loads(capsys.readouterr().out)
+    assert delivery["context"]["text"] == card_text
+    receipt_path = delivery["reference"]["path"]
+
+    candidate = root / "work/candidate.py"
+    candidate.write_text("FACTOR = 2\n")
+    round_args = [*operation, "round", *session_args, "--candidate", str(candidate),
+                  "--hypothesis", "Apply selected knowledge"]
+    with pytest.raises(SystemExit):
+        main([*round_args, "--knowledge-ref", search_path])
+    assert "read receipt from this session" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([*round_args, "--knowledge-ref", local_path + "#unknown"])
+    assert "delivered resources" in capsys.readouterr().err
+    execute = optimization_session._session_execute
+
+    def observe_pending(root, directory, plan, deadline):
+        current = dashboard_snapshot(root)["data"]["pending_candidate"]
+        assert current["candidate_id"] == "candidate-001" and current["round"] == 1
+        assert [use["ref"] for use in current["knowledge_uses"]] == [locator, local_item]
+        return execute(root, directory, plan, deadline)
+
+    monkeypatch.setattr(optimization_session, "_session_execute", observe_pending)
+    assert main([*round_args, "--knowledge-ref", receipt_path,
+                 "--knowledge-ref", local_path + "#" + local_item]) == 0
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        main([*read_args, locator])
+    assert "from the current round" in capsys.readouterr().err
+    capsys.readouterr()
+
+    monkeypatch.setattr(optimization_session, "_session_execute", execute)
+    phase["items"] = []
+    assert main(query_args) == 0
+    capsys.readouterr()
+    assert submit(root, -1, capsys)["latest_observation"]["assessment"]["score"] is None
+    phase["state"] = "unreachable"
+    assert main(query_args) == 0
+    capsys.readouterr()
+    data = dashboard_snapshot(root)["data"]
+    first, empty, unavailable = data["managed_retrievals"]
+    assert [first["round"], empty["round"], unavailable["round"]] == [1, 2, 3]
+    assert {entry["locator"] for entry in first["external"]["reads"]} == {locator, uncited}
+    assert empty["external"]["state"] == "ok" and empty["external"]["count"] == 0
+    assert unavailable["external"]["state"] == "unreachable"
+    row, failed = data["candidates"]
+    assert (row["candidate_id"], row["round"], row["measured_score"], row["verdict"]) == (
+        "candidate-001", 1, 2, "PASS",
+    )
+    assert [(use["source"], use["ref"]) for use in row["knowledge_uses"]] == [
+        ("cannbot-knowledge", locator), ("local", local_item),
+    ]
+    assert row["knowledge_uses"][0]["card_sha256"] == digest
+    assert failed["knowledge_uses"] == [] and failed["measured_score"] is None
+    assert card_text not in json.dumps(data)
+    assert "private worker diagnostics" not in json.dumps(data)
+    for path in root.rglob("*.json"):
+        retained = path.read_text(encoding="utf-8")
+        assert card_text not in retained
+        assert "private worker diagnostics" not in retained
+
 
 def test_runtime_identity_covers_migrated_process_domain_and_not_removed_executor() -> None:
     from importlib.resources import files

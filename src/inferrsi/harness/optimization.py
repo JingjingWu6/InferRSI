@@ -10,6 +10,7 @@ from pathlib import Path
 from . import candidates
 from .artifact_primitives import digest, file_lock, sha256
 from .atomic_json import atomic_write_json
+from .records.evidence import sanitized_text
 from .task_protocol import TaskProtocolError
 from .usage import normalize_usage, usage_totals
 
@@ -163,6 +164,8 @@ def status(root: Path) -> dict:
         "task_instructions": str(root / "frozen/TASK.md"),
         "working_candidate": str(root / plan["working_candidate"]),
         "best": state["best"], "pending": state["pending"],
+        **({"external_knowledge": plan["external_knowledge"]} if "external_knowledge" in plan
+           else {}),
         "latest_observation": state["rounds"][-1] if state["rounds"] else None,
         "summary": str(root / "summary.json") if state["final"] is not None else None,
     }
@@ -175,19 +178,112 @@ def _active(state, *, reserve=0):
         raise ValueError("Optimization deadline exhausted, final evaluation is incomplete")
 
 
-def capture_context(root: Path, reader, *, retain_context, **request) -> dict:
+def _knowledge_round(plan, state):
+    _active(state, reserve=plan["final_reserve_seconds"])
+    if not plan["knowledge_allowed"]:
+        raise ValueError("Knowledge delivery is disabled by the frozen condition")
+    number = len(state["rounds"]) + 1
+    return number if number <= plan["round_limit"] else None
+
+
+def _knowledge_time(plan, state):
+    return state["deadline"] - time.time() - plan["final_reserve_seconds"]
+
+
+def _store_knowledge(root, kind, number, record):
+    directory = root / "knowledge"
+    if directory.is_symlink():
+        raise ValueError("Knowledge directory must not be a symbolic link")
+    directory.mkdir(exist_ok=True)
+    path = directory / f"{kind}-{uuid.uuid4().hex}.json"
+    atomic_write_json(path, record)
+    return {"path": path.relative_to(root).as_posix(), "sha256": sha256(path),
+            "kind": kind, "round": number}
+
+
+def capture_context(root: Path, reader, *, retain_context, external_provider=None,
+                    **request) -> dict:
     with _locked(root):
         plan, state = _load(root)
-        _active(state, reserve=plan["final_reserve_seconds"])
-        if plan.get("knowledge_allowed") is False:
-            raise ValueError("Knowledge delivery is disabled by the frozen condition")
+        number = _knowledge_round(plan, state)
+        settings = plan.get("external_knowledge")
+        if settings:
+            if number is None:
+                raise ValueError("Round budget consumed, run independent final evaluation")
+            if external_provider is None:
+                raise ValueError("The frozen external knowledge provider is unavailable")
+            request["relevance"] = sanitized_text(request["relevance"], "", limit=None)
         path, fingerprint = retain_context(root, context_id="context-" + uuid.uuid4().hex,
                                            reader=reader, **request)
         reference = {"path": path.relative_to(root).as_posix(), "sha256": fingerprint,
                      "kind": "delivered_context"}
+        if number is not None:
+            reference["round"] = number
         state["contexts"].append(reference)
+        response = {"reference": reference, "context": json.loads(path.read_text("utf-8"))}
+        if settings:
+            remaining = _knowledge_time(plan, state)
+            result = (
+                external_provider.search(request["relevance"], settings=settings,
+                                         limit=request["limit"], timeout=remaining)
+                if remaining > 0 else {"state": "timeout", "items": [], "count": 0}
+            )
+            search = {**result, **settings, "context_ref": reference["path"]}
+            search_ref = _store_knowledge(root, "external_search", number, search)
+            state["contexts"].append(search_ref)
+            response["external"] = {**search, "reference": search_ref}
         atomic_write_json(root / "state.json", state)
-    return {"reference": reference, "context": json.loads(path.read_text(encoding="utf-8"))}
+        return response
+
+
+def read_external_context(root: Path, provider, *, search_ref, locator, page):
+    with _locked(root):
+        plan, state = _load(root)
+        number = _knowledge_round(plan, state)
+        if not plan.get("external_knowledge") or provider is None:
+            raise ValueError("External knowledge is disabled or unavailable for this session")
+        if type(page) is not int or page < 1:
+            raise ValueError("CANNBot page must be a positive integer")
+        reference = next((entry for entry in state["contexts"]
+                          if entry["path"] == search_ref and entry["kind"] == "external_search"
+                          and entry["round"] == number), None)
+        if reference is None:
+            raise ValueError("Supply a CANNBot search reference from the current round")
+        search = json.loads((root / reference["path"]).read_text("utf-8"))
+        hit = next((item for item in search["items"] if item["locator"] == locator), None)
+        if search["state"] != "ok" or not search["revision"] or hit is None:
+            raise ValueError("Supply a versioned CANNBot hit from the recorded search")
+        remaining = _knowledge_time(plan, state)
+        if remaining <= 0:
+            raise ValueError("Optimization deadline exhausted, final evaluation time is reserved")
+        revision, card_sha256 = search["revision"], hit["card_sha256"]
+        body = provider.read(locator, revision=revision, card_sha256=card_sha256,
+                             page=page, timeout=remaining)
+        receipt = {"search_ref": search_ref, "channel": search["channel"], "locator": locator,
+                   "revision": revision, "card_sha256": card_sha256, "page": page}
+        delivered = _store_knowledge(root, "external_read", number, receipt)
+        state["contexts"].append(delivered)
+        atomic_write_json(root / "state.json", state)
+        return {"reference": delivered, "receipt": receipt, "context": body}
+
+
+def _validate_knowledge_refs(root, contexts, refs):
+    if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
+        raise ValueError("Knowledge references must be a list of delivered references")
+    if len(set(refs)) != len(refs):
+        raise ValueError("Cite unique delivered knowledge references")
+    delivered = {entry["path"]: entry["kind"] for entry in contexts
+                 if entry["kind"] != "external_search"}
+    for ref in refs:
+        path, separator, item = ref.partition("#")
+        kind = delivered.get(path)
+        if kind is None or (separator and kind != "delivered_context"):
+            raise ValueError("Cite a delivered context or CANNBot read receipt from this session")
+        if separator:
+            capture = json.loads((root / path).read_text("utf-8"))
+            if not any(entry["ref"] == item and entry["resources"]
+                       for entry in capture["contexts"]):
+                raise ValueError("Cite an item with delivered resources from this context")
 
 
 def _usage_record(source, *, fingerprint=True):
@@ -360,12 +456,7 @@ def evaluate_round(root: Path, *, candidate: Path | None, hypothesis: str,
         if strategy is not None and (not isinstance(strategy, str) or not strategy.strip()):
             raise ValueError("Strategy must be a nonempty declaration")
         if knowledge_refs is not None:
-            available = {context["path"] for context in state["contexts"]}
-            if (not isinstance(knowledge_refs, list)
-                    or any(not isinstance(ref, str) or ref not in available
-                           for ref in knowledge_refs)
-                    or len(set(knowledge_refs)) != len(knowledge_refs)):
-                raise ValueError("Cite unique delivered context paths from this campaign")
+            _validate_knowledge_refs(root, state["contexts"], knowledge_refs)
         source = root / state["best"]["path"] if final else Path(candidate)
         if (source.is_symlink() or (plan["candidate_kind"] == "file"
                 and (not source.is_file() or source.suffix != ".py"))

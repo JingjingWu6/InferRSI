@@ -311,6 +311,51 @@ def read_searches(root: Path, campaign_id, rows, retrievals):
     return results
 
 
+def managed_knowledge(root, contexts):
+    """Project managed deliveries and explicit citation targets without card bodies."""
+    queries, external, citations = {}, {}, {}
+    for reference in contexts:
+        path, kind = reference["path"], reference["kind"]
+        record = json.loads((root / path).read_text("utf-8"))
+        number = reference.get("round")
+        if kind == "delivered_context":
+            delivered = {item["ref"] for item in record["contexts"] if item["resources"]}
+            items = [
+                {**{key: item.get(key) for key in ("ref", "title", "revision")},
+                 "delivered": item["ref"] in delivered}
+                for item in record["items"]
+            ]
+            if number is not None:
+                request = record["request"]
+                queries[path] = {
+                    "round": number, "path": path,
+                    "query": request.get("relevance") or request.get("query"),
+                    "items": items,
+                }
+            citation = {"source": "local", "retrieval_round": number}
+            citations[path] = {**citation, "ref": path}
+            for item in items:
+                if item["delivered"]:
+                    citations[path + "#" + item["ref"]] = {
+                        **citation, "ref": item["ref"], "revision": item["revision"],
+                    }
+        elif kind == "external_search":
+            search = {**record, "path": path, "reads": []}
+            external[path] = search
+            queries[record["context_ref"]]["external"] = search
+        elif kind == "external_read":
+            receipt = {**record, "path": path}
+            external[record["search_ref"]]["reads"].append(receipt)
+            citations[path] = {
+                "source": record["channel"], "retrieval_round": number,
+                "ref": record["locator"], "revision": record["revision"],
+                "card_sha256": record["card_sha256"], "page": record["page"],
+            }
+    return public_value(list(queries.values())), {
+        path: public_value(citation) for path, citation in citations.items()
+    }
+
+
 def project_knowledge(root, data):
     """One projection for both layouts, offline export and live refresh."""
     story = data.get("story") or {}

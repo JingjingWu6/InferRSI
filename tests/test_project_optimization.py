@@ -210,15 +210,32 @@ def test_fixed_rounds_and_frozen_protocol_are_not_bypassed(project, capsys):
         submit(project, capsys, 30)
 
 
-def test_project_knowledge_uses_find_and_records_budget_omission(project, capsys):
-    start(project, capsys)
+@pytest.mark.parametrize("cannbot", [False, True])
+def test_project_knowledge_uses_find_and_records_budget_omission(
+    project, capsys, monkeypatch, cannbot,
+):
+    from inferrsi.apps.cannbot import project as channel
+
+    def unavailable(*args, **kwargs):
+        if not cannbot:
+            pytest.fail("local-only retrieval called the external channel")
+        raise channel.ChannelFailure("synthetic missing grant", state="not_enabled")
+
+    monkeypatch.setattr(channel, "describe", unavailable)
+    extra = ("--cannbot-platform", "a3") if cannbot else ()
+    start(project, capsys, extra=extra)
     root = project[3]
     assert main([
         "campaign", "knowledge", "--directory", str(root),
         "--query", "cache per-step masks ran out of device memory",
         "--limit", "1", "--context-bytes", "1",
     ]) == 0
-    capture = json.loads(capsys.readouterr().out)["context"]
+    answer = json.loads(capsys.readouterr().out)
+    if cannbot:
+        assert answer["external"]["state"] == "not_enabled"
+    else:
+        assert "external" not in answer
+    capture = answer["context"]
     assert capture["selection"]["method"] == "find-lexical-v1"
     item, = capture["items"]
     assert item["ref"] == "checkout:case.qwen-ascend-rejected-directions"
