@@ -340,11 +340,21 @@ def managed_knowledge(root, contexts):
                         **citation, "ref": item["ref"], "revision": item["revision"],
                     }
         elif kind == "external_search":
-            search = {**record, "path": path, "reads": []}
+            # The digest checks file integrity, not whether the record's
+            # fields are safe to disclose. Expose only known view metadata.
+            search = {
+                **{key: record.get(key) for key in (
+                    "channel", "backend", "platform", "state", "revision",
+                    "score_scale", "count", "elapsed_ms",
+                )},
+                "path": path, "reads": [],
+                "items": [{key: hit.get(key) for key in ("locator", "score", "card_sha256")}
+                          for hit in record["items"]],
+            }
             external[path] = search
             queries[record["context_ref"]]["external"] = search
         elif kind == "external_read":
-            receipt = {**record, "path": path}
+            receipt = {key: record[key] for key in ("locator", "page")}
             external[record["search_ref"]]["reads"].append(receipt)
             citations[path] = {
                 "source": record["channel"], "retrieval_round": number,

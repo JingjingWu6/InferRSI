@@ -1,5 +1,6 @@
 """Run the current-Agent protocol using real child processes and synthetic work."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -599,6 +600,23 @@ def test_cannbot_query_and_read_trace_to_candidate(tmp_path, task, capsys, monke
         retained = path.read_text(encoding="utf-8")
         assert card_text not in retained
         assert "private worker diagnostics" not in retained
+
+    # Even an imported record with a matching digest must not widen the view.
+    state_path = root / "state.json"
+    state = json.loads(state_path.read_text())
+    for reference in state["contexts"]:
+        if reference["path"] not in (search_path, receipt_path):
+            continue
+        path = root / reference["path"]
+        record = json.loads(path.read_text())
+        record["text"] = card_text
+        if "items" in record:
+            record["items"][0]["summary"] = card_text
+        raw = json.dumps(record).encode()
+        path.write_bytes(raw)
+        reference["sha256"] = hashlib.sha256(raw).hexdigest()
+    state_path.write_text(json.dumps(state))
+    assert card_text not in json.dumps(dashboard_snapshot(root))
 
 
 def test_runtime_identity_covers_migrated_process_domain_and_not_removed_executor() -> None:
