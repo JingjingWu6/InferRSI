@@ -437,6 +437,7 @@ def test_knowledge_delivery_is_retained_and_bound_to_round(session, capsys):
         "--limit", "1", "--context-bytes", "8192",
     ]) == 0
     delivered = json.loads(capsys.readouterr().out)
+    assert set(delivered["reference"]) == {"path", "sha256", "kind"}
     path = session / delivered["reference"]["path"]
     capture, state = verify_capture(path.read_bytes())
     assert state == "verified"
@@ -456,7 +457,7 @@ def test_knowledge_delivery_is_retained_and_bound_to_round(session, capsys):
             item["ref"], resource["path"], revision=item["revision"]
         )
     result = submit(session, 2, capsys)
-    assert result["latest_observation"]["contexts"] == [delivered["reference"]]
+    assert result["latest_observation"]["contexts"] == [{**delivered["reference"], "round": 1}]
 
     from inferrsi.apps.views.dashboard import dashboard_snapshot
 
@@ -572,6 +573,14 @@ def test_cannbot_query_and_read_trace_to_candidate(tmp_path, task, capsys, monke
     capsys.readouterr()
 
     monkeypatch.setattr(optimization_session, "_session_execute", execute)
+    phase["items"] = [uncited]
+    assert main(query_args) == 0
+    later_search = json.loads(capsys.readouterr().out)["external"]["reference"]["path"]
+    assert main([*operation, "knowledge-read", *session_args, "--search-ref", later_search,
+                 "--locator", uncited]) == 0
+    later_reference = json.loads(capsys.readouterr().out)["reference"]
+    later_path = later_reference["path"]
+
     phase["items"] = []
     assert main(query_args) == 0
     capsys.readouterr()
@@ -580,9 +589,10 @@ def test_cannbot_query_and_read_trace_to_candidate(tmp_path, task, capsys, monke
     assert main(query_args) == 0
     capsys.readouterr()
     data = dashboard_snapshot(root)["data"]
-    first, empty, unavailable = data["managed_retrievals"]
-    assert [first["round"], empty["round"], unavailable["round"]] == [1, 2, 3]
+    first, later, empty, unavailable = data["managed_retrievals"]
+    assert [first["round"], later["round"], empty["round"], unavailable["round"]] == [1, 2, 2, 3]
     assert {entry["locator"] for entry in first["external"]["reads"]} == {locator, uncited}
+    assert later["external"]["reads"] == [{"locator": uncited, "page": 1}]
     assert empty["external"]["state"] == "ok" and empty["external"]["count"] == 0
     assert unavailable["external"]["state"] == "unreachable"
     row, failed = data["candidates"]
@@ -601,11 +611,26 @@ def test_cannbot_query_and_read_trace_to_candidate(tmp_path, task, capsys, monke
         assert card_text not in retained
         assert "private worker diagnostics" not in retained
 
-    # Even an imported record with a matching digest must not widen the view.
     state_path = root / "state.json"
-    state = json.loads(state_path.read_text())
+    original_state = state_path.read_bytes()
+    state = json.loads(original_state)
+    first_round = state["rounds"][0]
+    original_refs = first_round["knowledge_refs"]
+    original_contexts = first_round["contexts"]
+    first_round["knowledge_refs"] = [later_path]
+    state_path.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="Round knowledge attribution"):
+        dashboard_snapshot(root)
+    first_round["knowledge_refs"] = original_refs
+    first_round["contexts"] = [*original_contexts, later_reference]
+    state_path.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="Round knowledge attribution"):
+        dashboard_snapshot(root)
+    first_round["contexts"] = original_contexts
+
+    # Even an imported record with a matching digest must not widen the view.
     for reference in state["contexts"]:
-        if reference["path"] not in (search_path, receipt_path):
+        if reference["path"] not in (search_path, later_path):
             continue
         path = root / reference["path"]
         record = json.loads(path.read_text())
@@ -617,6 +642,18 @@ def test_cannbot_query_and_read_trace_to_candidate(tmp_path, task, capsys, monke
         reference["sha256"] = hashlib.sha256(raw).hexdigest()
     state_path.write_text(json.dumps(state))
     assert card_text not in json.dumps(dashboard_snapshot(root))
+
+    # Updating the session-wide receipt and its hash cannot rebind the citation.
+    path = root / receipt_path
+    receipt = json.loads(path.read_text())
+    receipt["locator"] = uncited
+    raw = json.dumps(receipt).encode()
+    path.write_bytes(raw)
+    cited = next(entry for entry in state["contexts"] if entry["path"] == receipt_path)
+    cited["sha256"] = hashlib.sha256(raw).hexdigest()
+    state_path.write_text(json.dumps(state))
+    with pytest.raises(ValueError, match="Cited knowledge context differs"):
+        dashboard_snapshot(root)
 
 
 def test_runtime_identity_covers_migrated_process_domain_and_not_removed_executor() -> None:

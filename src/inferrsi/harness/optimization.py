@@ -104,13 +104,25 @@ def _load(root):
         raise ValueError("Frozen baseline changed")
     if candidates.identity(root / state["best"]["path"]) != state["best"]["sha256"]:
         raise ValueError("Selected candidate changed")
+    contexts = {}
     for context in state["contexts"]:
         if sha256(root / context["path"]) != context["sha256"]:
             raise ValueError("Delivered knowledge context changed")
+        contexts[context["path"]] = context
     for record in [*state["rounds"], *([state["final"]] if state["final"] else [])]:
         directory = root / record["path"]
-        if sha256(directory / "observation.json") != record["observation_sha256"]:
+        raw = (directory / "observation.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != record["observation_sha256"]:
             raise ValueError("Retained assessment record changed")
+        observation = json.loads(raw)
+        if any(observation.get(key) != record.get(key) for key in ("knowledge_refs", "contexts")):
+            raise ValueError("Round knowledge attribution differs from the retained observation")
+        if observation.get("knowledge_refs"):
+            submitted = {ref["path"]: ref for ref in observation["contexts"]}
+            for ref in observation["knowledge_refs"]:
+                path = ref.partition("#")[0]
+                if path not in submitted or submitted[path] != contexts.get(path):
+                    raise ValueError("Cited knowledge context differs from the submitted snapshot")
         if candidates.identity(directory / plan["candidate_name"]) != record["candidate_sha256"]:
             raise ValueError("Retained round candidate changed")
         if sha256(directory / "execution/execution.json") != record["execution_sha256"]:
@@ -217,9 +229,9 @@ def capture_context(root: Path, reader, *, retain_context, external_provider=Non
                                            reader=reader, **request)
         reference = {"path": path.relative_to(root).as_posix(), "sha256": fingerprint,
                      "kind": "delivered_context"}
-        if number is not None:
-            reference["round"] = number
-        state["contexts"].append(reference)
+        # Keep the local tool response compatible with stored Codex trace verification.
+        retained = {**reference, "round": number} if number is not None else reference
+        state["contexts"].append(retained)
         response = {"reference": reference, "context": json.loads(path.read_text("utf-8"))}
         if settings:
             remaining = _knowledge_time(plan, state)
